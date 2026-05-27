@@ -58,6 +58,10 @@ export default class GDeejSerial extends GObject.Object {
 
   _bindings: GObject.Binding[] = [];
   _listeners: SerialListener[] = [];
+  _reconnectAttempts = 0;
+  _activeReadOps = 0;
+  _destroyed = false;
+  _disconnectSeq = 0;
 
   constructor() {
     super();
@@ -141,20 +145,24 @@ export default class GDeejSerial extends GObject.Object {
   }
 
   async destroy() {
-    settings.disconnect(this._settingsHandlerId!);
+    this._destroyed = true;
+
+    if (this._settingsHandlerId) {
+      settings.disconnect(this._settingsHandlerId);
+      this._settingsHandlerId = null!;
+    }
 
     for (const binding of this._bindings) {
       binding.unbind();
     }
 
     this._listeners.length = 0;
-    this._listeners = null!;
 
-    this.output = null!;
+    this.output = [];
 
-    this._outputBuffer = null!;
+    this._outputBuffer.length = 0;
 
-    this._detectedDevices = null!;
+    this._detectedDevices.length = 0;
 
     if (this._readDeviceLoopSourceId) {
       try {
@@ -189,27 +197,86 @@ export default class GDeejSerial extends GObject.Object {
   }
 
   async _disconnect() {
+    const disconnectSeq = ++this._disconnectSeq;
+
     this.connected = false;
 
     if (this._reconnectTimeoutId) {
       GLib.Source.remove(this._reconnectTimeoutId);
+      this._reconnectTimeoutId = null!;
     }
 
-    try {
-      this._deviceSubprocess?.force_exit();
-    } catch (err) {
-      console.warn(err);
+    if (this._readDeviceLoopSourceId) {
+      try {
+        GLib.source_remove(this._readDeviceLoopSourceId);
+      } catch (err) {
+        console.warn(err);
+      }
+      this._readDeviceLoopSourceId = null!;
     }
+
+    this._readDeviceLoopCancellable?.cancel();
+    this._readDeviceLoopCancellable = null!;
+
+    const stdout = this._deviceStdout;
+    const stderr = this._deviceStderr;
+    const subprocess = this._deviceSubprocess;
+
+    this._deviceStdout = null!;
+    this._deviceStderr = null!;
     this._deviceSubprocess = null!;
 
     try {
-      this._readDeviceLoopCancellable?.cancel();
-      await this._deviceStdout?.close_async(GLib.PRIORITY_DEFAULT, null);
-      await this._deviceStderr?.close_async(GLib.PRIORITY_DEFAULT, null);
+      subprocess?.force_exit();
     } catch (err) {
       console.warn(err);
     }
-    this._deviceStdout = null!;
+
+    const closePromises: Promise<unknown>[] = [];
+    if (stdout) {
+      closePromises.push(
+        stdout.close_async(
+          GLib.PRIORITY_DEFAULT,
+          null
+        ) as unknown as Promise<unknown>
+      );
+    }
+    if (stderr) {
+      closePromises.push(
+        stderr.close_async(
+          GLib.PRIORITY_DEFAULT,
+          null
+        ) as unknown as Promise<unknown>
+      );
+    }
+
+    for (const closePromise of closePromises) {
+      try {
+        await closePromise;
+      } catch (err) {
+        if (
+          err instanceof Gio.IOErrorEnum &&
+          err.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)
+        ) {
+          continue;
+        }
+
+        if (
+          err instanceof Error &&
+          err.message.includes('outstanding operation')
+        ) {
+          continue;
+        }
+
+        console.warn(err);
+      }
+    }
+
+    if (disconnectSeq !== this._disconnectSeq) {
+      return;
+    }
+
+    this._activeReadOps = 0;
   }
 
   async _connect() {
@@ -230,14 +297,25 @@ export default class GDeejSerial extends GObject.Object {
   async _reconnect(force = false) {
     await this._disconnect();
 
+    if (this._destroyed) {
+      return;
+    }
+
     if (!this.enabled || (!force && !this.autoReconnect)) {
       return;
     }
+
+    this._reconnectAttempts++;
 
     this._reconnectTimeoutId = GLib.timeout_add_seconds(
       GLib.PRIORITY_LOW,
       GDeejSerial.RECONNECT_TIMEOUT_SECONDS,
       () => {
+        if (this._destroyed || !this.enabled) {
+          this._reconnectTimeoutId = null!;
+          return GLib.SOURCE_REMOVE;
+        }
+
         this._reconnectTimeoutId = null!;
 
         this._connect().catch((err) => {
@@ -258,6 +336,10 @@ export default class GDeejSerial extends GObject.Object {
   }
 
   _queueReadDeviceLoop() {
+    if (this._destroyed || !this.enabled) {
+      return;
+    }
+
     if (this._readDeviceLoopSourceId) {
       try {
         GLib.source_remove(this._readDeviceLoopSourceId);
@@ -284,17 +366,27 @@ export default class GDeejSerial extends GObject.Object {
   }
 
   _readDeviceLoop() {
+    if (this._destroyed || !this.enabled) {
+      return;
+    }
+
     if (!this._deviceStdout) {
       return this._reconnect();
     }
 
+    const loopSeq = this._disconnectSeq;
     this._readDeviceLoopCancellable = new Gio.Cancellable();
+    this._activeReadOps++;
 
     this._deviceStdout.read_line_async(
       GLib.PRIORITY_DEFAULT,
       this._readDeviceLoopCancellable,
       (stream, res) => {
         try {
+          if (this._destroyed || loopSeq !== this._disconnectSeq) {
+            return;
+          }
+
           if (!stream) {
             throw new Error('Failed to read device');
           }
@@ -340,14 +432,36 @@ export default class GDeejSerial extends GObject.Object {
             console.warn(err);
           }
 
-          this._reconnect();
+          if (!this._destroyed && loopSeq === this._disconnectSeq) {
+            this._reconnect();
+          }
         } finally {
+          this._activeReadOps = Math.max(0, this._activeReadOps - 1);
+
           if (this.initialConnect) {
             this.initialConnect = false;
           }
         }
       }
     );
+  }
+
+  getHealthSnapshot() {
+    const cancellable = this._readDeviceLoopCancellable;
+
+    return {
+      connected: this.connected,
+      enabled: this.enabled,
+      reconnectAttempts: this._reconnectAttempts,
+      activeReadOps: this._activeReadOps,
+      hasReadLoopSource: Boolean(this._readDeviceLoopSourceId),
+      hasReconnectTimeout: Boolean(this._reconnectTimeoutId),
+      hasStdout: Boolean(this._deviceStdout),
+      hasStderr: Boolean(this._deviceStderr),
+      hasSubprocess: Boolean(this._deviceSubprocess),
+      hasCancellable: Boolean(cancellable),
+      cancellableCancelled: cancellable ? cancellable.is_cancelled() : false
+    };
   }
 
   _bufferOutput(line: string) {
@@ -386,6 +500,10 @@ export default class GDeejSerial extends GObject.Object {
   }
 
   async _getDevicePath(): Promise<string> {
+    if (this._destroyed) {
+      throw new Error('Serial object destroyed');
+    }
+
     if (!this.autoDetect) {
       this._devicePath = settings.get_string(settingsKeys.DEVICE_PATH);
       return this._devicePath;
@@ -436,6 +554,10 @@ export default class GDeejSerial extends GObject.Object {
   }
 
   _updateDeviceStatus(status: serialDeviceStatuses) {
+    if (this._destroyed) {
+      return;
+    }
+
     const device = this._detectedDevices.find(
       ({ path }) => path === this._devicePath
     );
@@ -453,11 +575,19 @@ export default class GDeejSerial extends GObject.Object {
   }
 
   private _checkErrors() {
+    if (this._destroyed || !this._deviceStderr) {
+      return;
+    }
+
     this._deviceStderr?.read_line_async(
       GLib.PRIORITY_DEFAULT,
       null,
       (stream, res) => {
         try {
+          if (this._destroyed) {
+            return;
+          }
+
           if (!stream) {
             throw new Error('Failed to read device');
           }
@@ -478,7 +608,9 @@ export default class GDeejSerial extends GObject.Object {
             console.warn(err);
           }
 
-          this._reconnect();
+          if (!this._destroyed) {
+            this._reconnect();
+          }
         } finally {
           if (this.initialConnect) {
             this.initialConnect = false;

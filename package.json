@@ -5,7 +5,8 @@
   "main": "extension.js",
   "scripts": {
     "build": "make && make install",
-    "start": "env GNOME_SHELL_SLOWDOWN_FACTOR=2 MUTTER_DEBUG_DUMMY_MODE_SPECS=1024x768 SHELL_DEBUG=all dbus-run-session -- gnome-shell --nested --wayland"
+    "start": "env G_MESSAGES_DEBUG=all SHELL_DEBUG=all dbus-run-session -- gnome-shell --devkit --wayland 2>&1 | grep --line-buffered -E \"gdeej@kareraisu\\.me|deej-stream-debug|deej-health|JS (ERROR|WARNING)|Gio\\.IOErrorEnum|g_signal_handler_disconnect|volume-control|serial\\.js\"",
+    "start:all": "env G_MESSAGES_DEBUG=all SHELL_DEBUG=all dbus-run-session -- gnome-shell --devkit --wayland"
   },
   "author": "Stepan Shilin",
   "license": "MIT",
