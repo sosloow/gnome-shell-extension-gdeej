@@ -54,7 +54,6 @@ export default class GDeejSerial extends GObject.Object {
   _readDeviceLoopCancellable?: Gio.Cancellable;
 
   _reconnectTimeoutId?: number;
-  _settingsHandlerId?: number;
 
   _bindings: GObject.Binding[] = [];
   _listeners: SerialListener[] = [];
@@ -74,7 +73,7 @@ export default class GDeejSerial extends GObject.Object {
     super._init();
 
     // @ts-expect-error connectObject
-    this._settingsHandlerId = settings.connectObject(
+    settings.connectObject(
       `changed::${settingsKeys.SERIAL_ENABLED}`,
       () =>
         settings.get_boolean(settingsKeys.SERIAL_ENABLED)
@@ -98,7 +97,7 @@ export default class GDeejSerial extends GObject.Object {
 
         this._reconnect(true);
       },
-      `changed::${settingsKeys.DEVICE_AUTO_DETECT}`,
+      `changed::${settingsKeys.DEVICE_BAUD_RATE}`,
       () => {
         this.baudRate = settings.get_string(settingsKeys.DEVICE_BAUD_RATE);
 
@@ -141,7 +140,8 @@ export default class GDeejSerial extends GObject.Object {
   }
 
   async destroy() {
-    settings.disconnect(this._settingsHandlerId!);
+    // @ts-expect-error disconnectObject
+    settings.disconnectObject(this);
 
     for (const binding of this._bindings) {
       binding.unbind();
@@ -184,8 +184,14 @@ export default class GDeejSerial extends GObject.Object {
     return this._disconnect();
   }
 
-  async addListener(listener: SerialListener) {
+  addListener(listener: SerialListener) {
     this._listeners.push(listener);
+  }
+
+  removeListener(listener: SerialListener) {
+    this._listeners = this._listeners.filter(
+      (existing) => existing !== listener
+    );
   }
 
   async _disconnect() {

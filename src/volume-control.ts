@@ -19,8 +19,12 @@ export default class GDeejVolumeControl extends GObject.Object {
     name: 'GDeej Volume Control'
   });
   private _streams: Map<string, Set<Gvc.MixerStream>> = new Map();
+  private _streamIds = new Map<
+    number,
+    { name: string; stream: Gvc.MixerStream }
+  >();
   private _sliders: Slider[] = [];
-  private _settingsHandlerId: number;
+  private _serialListener = this._onData.bind(this);
 
   constructor() {
     super();
@@ -28,26 +32,32 @@ export default class GDeejVolumeControl extends GObject.Object {
     this._initSliders();
     this._initGvc();
 
-    serial.addListener(this._onData.bind(this));
+    serial.addListener(this._serialListener);
 
     // @ts-expect-error connectObject
-    this._settingsHandlerId = settings.connectObject(
+    settings.connectObject(
       `changed::${settingsKeys.SLIDERS}`,
-      () => this._initSliders()
+      () => this._initSliders(),
+      this
     );
   }
 
   destroy() {
+    // @ts-expect-error disconnectObject
+    settings.disconnectObject(this);
+    serial.removeListener(this._serialListener);
+
+    // @ts-expect-error disconnectObject
+    this._control.disconnectObject(this);
     this._control.close();
     this._streams.clear();
+    this._streamIds.clear();
 
     for (const slider of this._sliders) {
       slider.streams.clear();
     }
 
     this._control = null!;
-
-    settings.disconnect(this._settingsHandlerId);
   }
 
   _onData(values: string[]) {
@@ -60,7 +70,10 @@ export default class GDeejVolumeControl extends GObject.Object {
       }
 
       const new_level = getSliderLevel(slider, value);
-      if (Math.abs(new_level - slider.level) > settings.get_double(settingsKeys.NOISE_REDUCTION)) {
+      if (
+        Math.abs(new_level - slider.level) >
+        settings.get_double(settingsKeys.NOISE_REDUCTION)
+      ) {
         slider.value = value;
         slider.level = new_level;
 
@@ -83,33 +96,43 @@ export default class GDeejVolumeControl extends GObject.Object {
   }
 
   private _initGvc() {
-    this._control.connect('stream-added', (_, id: number) => {
-      const stream = this._control.lookup_stream_id(id);
-      if (!stream) return;
+    // @ts-expect-error connectObject
+    this._control.connectObject(
+      'stream-added',
+      (_: Gvc.MixerControl, id: number) => {
+        const stream = this._control.lookup_stream_id(id);
+        if (!stream) return;
 
-      if (stream.is_event_stream) return;
+        if (stream.is_event_stream) return;
 
-      this._addStream(stream.get_name(), stream);
-    });
+        const name = stream.get_name();
+        this._streamIds.set(id, { name, stream });
+        this._addStream(id, name, stream);
+      },
+      'stream-removed',
+      (_: Gvc.MixerControl, id: number) => {
+        const entry = this._streamIds.get(id);
+        if (!entry) return;
 
-    this._control.connect('stream-removed', (_, id: number) => {
-      const stream = this._control.lookup_stream_id(id);
-      if (!stream) return;
-
-      this._removeStream(stream.get_name());
-    });
-    this._control.connect('default-sink-changed', () => {
-      this._setSliderStream(
-        SliderTarget.SYSTEM,
-        this._control.get_default_sink()
-      );
-    });
-    this._control.connect('default-source-changed', () => {
-      this._setSliderStream(
-        SliderTarget.MIC,
-        this._control.get_default_source()
-      );
-    });
+        this._streamIds.delete(id);
+        this._removeStream(entry.name, entry.stream);
+      },
+      'default-sink-changed',
+      () => {
+        this._setSliderStream(
+          SliderTarget.SYSTEM,
+          this._control.get_default_sink()
+        );
+      },
+      'default-source-changed',
+      () => {
+        this._setSliderStream(
+          SliderTarget.MIC,
+          this._control.get_default_source()
+        );
+      },
+      this
+    );
 
     this._control.open();
   }
@@ -123,7 +146,7 @@ export default class GDeejVolumeControl extends GObject.Object {
     slider.streams.add(stream);
   }
 
-  private _addStream(name: string, stream: Gvc.MixerStream) {
+  private _addStream(id: number, name: string, stream: Gvc.MixerStream) {
     if (!name) return;
 
     let streams = this._streams.get(name);
@@ -143,14 +166,15 @@ export default class GDeejVolumeControl extends GObject.Object {
       }
 
       try {
-        if (slider.target === SliderTarget.REGEX &&
+        if (
+          slider.target === SliderTarget.REGEX &&
           slider.customApp &&
-          (new RegExp(slider.customApp).test(name))
+          new RegExp(slider.customApp).test(name)
         ) {
           slider.streams.add(stream);
         }
-      } catch (e) {
-        console.warn("Syntax error in RegExp targets");
+      } catch {
+        console.warn('Syntax error in RegExp targets');
       }
     }
 
@@ -160,23 +184,27 @@ export default class GDeejVolumeControl extends GObject.Object {
     if (steamSlider) {
       isSteamGame(name)
         .then((isSteamGame) => {
-          if (isSteamGame) steamSlider.streams.add(stream);
+          if (!isSteamGame || this._streamIds.get(id)?.stream !== stream) {
+            return;
+          }
+
+          this._sliders
+            .find((slider) => slider.target === SliderTarget.STEAM)
+            ?.streams.add(stream);
         })
         .catch(console.warn);
     }
   }
 
-  private _removeStream(name: string) {
-    if (!name) return;
-
+  private _removeStream(name: string, stream: Gvc.MixerStream) {
     const streams = this._streams.get(name);
+    if (streams) {
+      streams.delete(stream);
+      if (streams.size === 0) this._streams.delete(name);
+    }
 
-    if (!streams) return;
-
-    for (const stream of streams) {
-      for (const slider of this._sliders) {
-        slider.streams.delete(stream);
-      }
+    for (const slider of this._sliders) {
+      slider.streams.delete(stream);
     }
   }
 
@@ -191,7 +219,8 @@ export default class GDeejVolumeControl extends GObject.Object {
       const oldSlider = oldSliders.find(
         (oldSlider) =>
           oldSlider.target === slider.target &&
-          ((oldSlider.target !== SliderTarget.CUSTOM_APP && oldSlider.target !== SliderTarget.REGEX) ||
+          ((oldSlider.target !== SliderTarget.CUSTOM_APP &&
+            oldSlider.target !== SliderTarget.REGEX) ||
             oldSlider.customApp === slider.customApp)
       );
 
@@ -248,17 +277,17 @@ export default class GDeejVolumeControl extends GObject.Object {
     const result: Set<Gvc.MixerStream> = new Set();
 
     try {
-      let built_regex = new RegExp(regex);
+      const built_regex = new RegExp(regex);
 
       for (const [name, streams] of this._streams.entries()) {
-        if (!(built_regex.test(name))) continue;
+        if (!built_regex.test(name)) continue;
 
         for (const stream of streams) {
           result.add(stream);
         }
       }
-    } catch (e) {
-      console.warn("Syntax error in RegExp targets");
+    } catch {
+      console.warn('Syntax error in RegExp targets');
     }
     return result;
   }
